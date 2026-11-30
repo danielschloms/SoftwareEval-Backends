@@ -348,6 +348,19 @@ public:
                     dispatch_1_ready);
   }
 
+  // Get the max. timestamp for the register groups of a segment load:
+  // NF fields, each occupying an EMUL register group -> NF * EMUL registers
+  uint64_t getMaxVdGroupSeg(void) {
+    auto const registerBaseIndex = getVdIndex();
+    // Spec guarantees vd + NF * EMUL <= 32; clamp anyway to stay in bounds
+    auto const nRegs = std::min<uint64_t>(getLoadStoreEmulNf(),
+                                          vectorRegisterWrites.size() -
+                                              registerBaseIndex);
+    auto start = vectorRegisterWrites.begin() + registerBaseIndex;
+    return std::max((*(std::max_element(start, start + nRegs))),
+                    dispatch_1_ready);
+  }
+
   uint64_t getDispatch1Ready(void) { return dispatch_1_ready; }
 
   uint64_t getDispatch2Ready(void) { return dispatch_2_ready; }

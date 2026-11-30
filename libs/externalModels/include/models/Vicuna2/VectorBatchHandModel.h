@@ -99,18 +99,20 @@ private:
     return isFractionalLmul != 0;
   }
 
+  uint64_t vlen_ = 0;
+
 public:
   VectorBatchHandModel(PerformanceModel *parent_)
-      : ConnectorModel("VectorBatchHandModel", parent_){
-            // vlen_ = std::stoi(std::getenv("VLEN"));
-            // vlane_width_ = std::stoi(std::getenv("VLANE_WIDTH"));
-            // if (vlane_width_ * 2 >= vlen_) {
-            //   unpack_2_depth--;
-            // }
-            // if (VectorConfig::vMemWidth * 2 >= vlen_) {
-            //   unpack_1_depth--;
-            // }
-        };
+      : ConnectorModel("VectorBatchHandModel", parent_) {
+    vlen_ = std::stoi(std::getenv("VLEN"));
+    // vlane_width_ = std::stoi(std::getenv("VLANE_WIDTH"));
+    // if (vlane_width_ * 2 >= vlen_) {
+    //   unpack_2_depth--;
+    // }
+    // if (VectorConfig::vMemWidth * 2 >= vlen_) {
+    //   unpack_1_depth--;
+    // }
+  };
 
   uint64_t *vs1_ptr;
   uint64_t *vs2_ptr;
@@ -118,6 +120,7 @@ public:
   uint64_t *vd_ptr;
   uint64_t *vm_ptr;
   uint64_t *vtype_ptr;
+  uint64_t *rs1_data_ptr;
 
   // Loads
   uint64_t *lsWidth_ptr;
@@ -142,6 +145,53 @@ public:
   }
 
   constexpr auto one() -> uint64_t { return 1; }
+
+  auto redsumDelay() -> uint64_t { return 16 / getSew(); }
+
+  auto getLoadStoreEmulShift() -> uint64_t {
+    auto const loadWidth = lsWidth_ptr[getInstrIndex()];
+    auto const sew = getSew();
+    auto const vlmul = getEncodedLmul();
+
+    // EMUL = LMUL >= m1 if loadWidth == sew
+    if (loadWidth > sew) {
+      // EMUL = multiple of LMUL
+      // Calculate by adding log2(loadWidth / sew) to vlmul
+      // If the fractional bit is still 1, EMUL = 1
+      // otherwise just the decoded multiplicative LMUL of that new value.
+      // m8 overflowing should result in an illegal instruction anyway, so it is
+      // not checked. See spec.
+      auto const encodedEmul = getEncodedLmul() + log2(loadWidth / sew);
+      if (lmulIsFractional(encodedEmul)) {
+
+      } else {
+        return 0;
+      }
+    } else if (loadWidth < sew) {
+      // EMUL = fraction of LMUL
+      // If LMUL fractional, or log2(loadWidth / sew) >= vlmul, EMUL = 1
+      // otherwise subtract log2(loadWidth / sew) from vlmul and decode.
+      // See spec.
+      auto const decrement = log2(sew / loadWidth);
+      if (decrement > vlmul) {
+        // Underflows to fractional LMUL
+        auto const vemul = (vlmul - decrement) & 0b11;
+        // 1/8: 0b01 -> shift by 3
+        // 1/4: 0b10 -> shift by 2
+        // 1/2: 0b11 -> shift by 1
+        // -> 4 - vemul (lower 2 bits)
+        return 4 - vemul;
+      } else {
+        if (vlmul & 0b100) {
+          // Fractional bit set
+          return 4 - (vlmul & 0b11);
+        } else {
+          return 0;
+        }
+      }
+    }
+    return 0;
+  }
 
   auto getLoadStoreEmul() -> uint64_t {
     auto const loadWidth = lsWidth_ptr[getInstrIndex()];
@@ -181,6 +231,29 @@ public:
   auto getNf() -> uint64_t { return nf_ptr[getInstrIndex()] + 1; }
   auto getNfSimm5() -> uint64_t { return simm5_ptr[getInstrIndex()] + 1; }
 
+  auto getSegMemDelay(uint64_t batch) -> uint64_t {
+    // Unaligned get 1 extra access (cycle) + 1 stall cycle
+    // 32 -> all aligned, 16 -> every second not aligned, 8 -> 2,3,4 not aligned
+    auto const elm_width = lsWidth_ptr[getInstrIndex()];
+    auto const mod = 32 / elm_width;
+    auto const n_elms = vlen_ / elm_width;
+    auto const nf = getNf();
+    bool aligned =
+        ((rs1_data_ptr[getInstrIndex()] + elm_width * batch) & 31) == 0;
+    auto const unaligned = (batch % mod != 0);
+    auto const delay =
+        aligned ? n_elms
+                : (nf % 2 == 0 ? 3 * n_elms : 2 * n_elms + (n_elms >> 1));
+    std::printf("unaligned ? %i -> %lu\n", unaligned, delay);
+    std::printf("addr 0x%lx\n", rs1_data_ptr[getInstrIndex()]);
+    return delay;
+    // return n_elms;
+  }
+
+  // Segment loads/stores: each of the NF fields occupies an EMUL register group
+  // (fractional EMUL rounds up to one register), so NF * EMUL registers total.
+  auto getLoadStoreEmulNf() -> uint64_t { return getNf() * getLoadStoreEmul(); }
+
   auto getVs1() -> uint64_t { return vectorRegisterWrites[getVs1Index()]; }
   auto getVs2() -> uint64_t { return vectorRegisterWrites[getVs2Index()]; }
   auto getVs3() -> uint64_t { return vectorRegisterWrites[getVs3Index()]; }
@@ -203,6 +276,9 @@ public:
     return val;
   }
 
+  auto setVdFinal(uint64_t timestamp) {
+    vectorRegisterWrites[getVdIndex()] = timestamp;
+  }
   auto setVd(uint64_t timestamp) {
     vectorRegisterWrites[getVdIndex()] = timestamp;
   }
@@ -217,7 +293,7 @@ public:
     wbFreeSignal = timestamp + 1;
   }
 
-  void setVsetSignal(uint64_t timestamp) { vsetSignal = timestamp - 1; }
+  void setVsetSignal(uint64_t timestamp) { vsetSignal = timestamp + 1; }
   auto getVsetSignal() -> uint64_t { return vsetSignal; };
 
   auto setMemArbiterSignal(uint64_t timestamp) -> void {
@@ -252,7 +328,13 @@ public:
     auto const emul = 2 * getLmul();
     auto const registerBaseIndex = getVdIndex();
     auto start = vectorRegisterWrites.begin() + registerBaseIndex;
-    // Ready 1 cycle after register done
+    return (*(std::max_element(start, start + emul)));
+  }
+
+  uint64_t getMaxVdGroupNarrow(void) {
+    auto const emul = std::max(getLmul(), 1ul);
+    auto const registerBaseIndex = getVdIndex();
+    auto start = vectorRegisterWrites.begin() + registerBaseIndex;
     return (*(std::max_element(start, start + emul)));
   }
 

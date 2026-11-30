@@ -210,20 +210,6 @@ public:
   auto getNf() -> uint64_t { return nf_ptr[getInstrIndex()] + 1; }
   auto getNfSimm5() -> uint64_t { return simm5_ptr[getInstrIndex()] + 1; }
 
-  // Currently unused. Memory delay of one segment batch: unaligned accesses
-  // need 1 extra memory access (cycle) + 1 stall cycle.
-  auto getSegMemDelay(uint64_t batch) -> uint64_t {
-    auto const elmWidth = lsWidth_ptr[getInstrIndex()]; // in bits
-    auto const nElms = vlen_ / elmWidth;
-    auto const nf = getNf();
-    auto const memBytes = VectorConfig::vMemWidth / 8;
-    // Byte address of the batch's first element (lsWidth is in bits)
-    auto const addr = rs1_data_ptr[getInstrIndex()] + (elmWidth / 8) * batch;
-    bool const aligned = (addr % memBytes) == 0;
-    return aligned ? nElms
-                   : (nf % 2 == 0 ? 3 * nElms : 2 * nElms + (nElms >> 1));
-  }
-
   // Segment loads/stores: each of the NF fields occupies an EMUL register group
   // (fractional EMUL rounds up to one register), so NF * EMUL registers total.
   auto getLoadStoreEmulNf() -> uint64_t { return getNf() * getLoadStoreEmul(); }

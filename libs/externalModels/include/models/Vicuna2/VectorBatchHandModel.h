@@ -24,6 +24,7 @@
 #include <string>
 
 #include "PerformanceModel.h"
+#include "models/Vicuna2/VectorConfig.h"
 
 #define PRINT_REG_COMMITS
 
@@ -58,6 +59,29 @@ private:
   auto getVs3Index() -> uint64_t { return vs3_ptr[getInstrIndex()]; }
 
   auto getVdIndex() -> uint64_t { return vd_ptr[getInstrIndex()]; }
+
+  static constexpr uint64_t nVRegs = VectorConfig::nVectorRegisters;
+
+  // Bounds-safe register timestamp access. Out-of-range register indices can
+  // only come from illegal or mis-traced instructions: they read as 0 (no
+  // dependency) and are not written.
+  auto regTime(uint64_t reg) -> uint64_t {
+    return reg < nVRegs ? vectorRegisterWrites[reg] : 0;
+  }
+  auto setRegTime(uint64_t reg, uint64_t timestamp) -> void {
+    if (reg < nVRegs) {
+      vectorRegisterWrites[reg] = timestamp;
+    }
+  }
+  // Max. timestamp of registers [base, base + count), clamped to v31
+  auto maxRegTime(uint64_t base, uint64_t count) -> uint64_t {
+    if (base >= nVRegs) {
+      return 0;
+    }
+    auto const end = std::max(std::min(base + count, nVRegs), base + 1);
+    auto const start = vectorRegisterWrites.begin();
+    return *std::max_element(start + base, start + end);
+  }
 
   auto getSew() -> uint64_t {
     uint64_t const vtype = vtype_ptr[getInstrIndex()];
@@ -148,51 +172,6 @@ public:
 
   auto redsumDelay() -> uint64_t { return 16 / getSew(); }
 
-  auto getLoadStoreEmulShift() -> uint64_t {
-    auto const loadWidth = lsWidth_ptr[getInstrIndex()];
-    auto const sew = getSew();
-    auto const vlmul = getEncodedLmul();
-
-    // EMUL = LMUL >= m1 if loadWidth == sew
-    if (loadWidth > sew) {
-      // EMUL = multiple of LMUL
-      // Calculate by adding log2(loadWidth / sew) to vlmul
-      // If the fractional bit is still 1, EMUL = 1
-      // otherwise just the decoded multiplicative LMUL of that new value.
-      // m8 overflowing should result in an illegal instruction anyway, so it is
-      // not checked. See spec.
-      auto const encodedEmul = getEncodedLmul() + log2(loadWidth / sew);
-      if (lmulIsFractional(encodedEmul)) {
-
-      } else {
-        return 0;
-      }
-    } else if (loadWidth < sew) {
-      // EMUL = fraction of LMUL
-      // If LMUL fractional, or log2(loadWidth / sew) >= vlmul, EMUL = 1
-      // otherwise subtract log2(loadWidth / sew) from vlmul and decode.
-      // See spec.
-      auto const decrement = log2(sew / loadWidth);
-      if (decrement > vlmul) {
-        // Underflows to fractional LMUL
-        auto const vemul = (vlmul - decrement) & 0b11;
-        // 1/8: 0b01 -> shift by 3
-        // 1/4: 0b10 -> shift by 2
-        // 1/2: 0b11 -> shift by 1
-        // -> 4 - vemul (lower 2 bits)
-        return 4 - vemul;
-      } else {
-        if (vlmul & 0b100) {
-          // Fractional bit set
-          return 4 - (vlmul & 0b11);
-        } else {
-          return 0;
-        }
-      }
-    }
-    return 0;
-  }
-
   auto getLoadStoreEmul() -> uint64_t {
     auto const loadWidth = lsWidth_ptr[getInstrIndex()];
     auto const sew = getSew();
@@ -231,61 +210,46 @@ public:
   auto getNf() -> uint64_t { return nf_ptr[getInstrIndex()] + 1; }
   auto getNfSimm5() -> uint64_t { return simm5_ptr[getInstrIndex()] + 1; }
 
+  // Currently unused. Memory delay of one segment batch: unaligned accesses
+  // need 1 extra memory access (cycle) + 1 stall cycle.
   auto getSegMemDelay(uint64_t batch) -> uint64_t {
-    // Unaligned get 1 extra access (cycle) + 1 stall cycle
-    // 32 -> all aligned, 16 -> every second not aligned, 8 -> 2,3,4 not aligned
-    auto const elm_width = lsWidth_ptr[getInstrIndex()];
-    auto const mod = 32 / elm_width;
-    auto const n_elms = vlen_ / elm_width;
+    auto const elmWidth = lsWidth_ptr[getInstrIndex()]; // in bits
+    auto const nElms = vlen_ / elmWidth;
     auto const nf = getNf();
-    bool aligned =
-        ((rs1_data_ptr[getInstrIndex()] + elm_width * batch) & 31) == 0;
-    auto const unaligned = (batch % mod != 0);
-    auto const delay =
-        aligned ? n_elms
-                : (nf % 2 == 0 ? 3 * n_elms : 2 * n_elms + (n_elms >> 1));
-    std::printf("unaligned ? %i -> %lu\n", unaligned, delay);
-    std::printf("addr 0x%lx\n", rs1_data_ptr[getInstrIndex()]);
-    return delay;
-    // return n_elms;
+    auto const memBytes = VectorConfig::vMemWidth / 8;
+    // Byte address of the batch's first element (lsWidth is in bits)
+    auto const addr = rs1_data_ptr[getInstrIndex()] + (elmWidth / 8) * batch;
+    bool const aligned = (addr % memBytes) == 0;
+    return aligned ? nElms
+                   : (nf % 2 == 0 ? 3 * nElms : 2 * nElms + (nElms >> 1));
   }
 
   // Segment loads/stores: each of the NF fields occupies an EMUL register group
   // (fractional EMUL rounds up to one register), so NF * EMUL registers total.
   auto getLoadStoreEmulNf() -> uint64_t { return getNf() * getLoadStoreEmul(); }
 
-  auto getVs1() -> uint64_t { return vectorRegisterWrites[getVs1Index()]; }
-  auto getVs2() -> uint64_t { return vectorRegisterWrites[getVs2Index()]; }
-  auto getVs3() -> uint64_t { return vectorRegisterWrites[getVs3Index()]; }
+  // Indexed loads/stores (incl. segment): the data EEW is SEW, so the data EMUL
+  // is LMUL (lsWidth is the index EEW and only sizes the index operand).
+  // Non-segment indexed instructions trace nf = 0.
+  auto getIndexedEmulNf() -> uint64_t { return getNf() * getLmul(); }
+
+  auto getVs1() -> uint64_t { return regTime(getVs1Index()); }
+  auto getVs2() -> uint64_t { return regTime(getVs2Index()); }
+  auto getVs3() -> uint64_t { return regTime(getVs3Index()); }
   auto getVs1(unsigned lmulIndex) -> uint64_t {
-    auto const reg = getVs1Index();
-    auto const val = vectorRegisterWrites[reg + lmulIndex];
-    // std::printf("(Vs1) Get t_v%lu = %lu\n", reg + lmulIndex, val);
-    return val;
+    return regTime(getVs1Index() + lmulIndex);
   }
   auto getVs2(unsigned lmulIndex) -> uint64_t {
-    auto const reg = getVs2Index();
-    auto const val = vectorRegisterWrites[reg + lmulIndex];
-    // std::printf("(Vs2) Get t_v%lu = %lu\n", reg + lmulIndex, val);
-    return val;
+    return regTime(getVs2Index() + lmulIndex);
   }
   auto getVs3(unsigned lmulIndex) -> uint64_t {
-    auto const reg = getVs3Index();
-    auto const val = vectorRegisterWrites[reg + lmulIndex];
-    // std::printf("(Vs3) Get t_v%lu = %lu\n", reg + lmulIndex, val);
-    return val;
+    return regTime(getVs3Index() + lmulIndex);
   }
 
-  auto setVdFinal(uint64_t timestamp) {
-    vectorRegisterWrites[getVdIndex()] = timestamp;
-  }
-  auto setVd(uint64_t timestamp) {
-    vectorRegisterWrites[getVdIndex()] = timestamp;
-  }
+  auto setVdFinal(uint64_t timestamp) { setRegTime(getVdIndex(), timestamp); }
+  auto setVd(uint64_t timestamp) { setRegTime(getVdIndex(), timestamp); }
   auto setVd(unsigned lmulIndex, uint64_t timestamp) {
-    auto const reg = getVdIndex();
-    vectorRegisterWrites[reg + lmulIndex] = timestamp + 1;
-    // std::printf("Set t_v%lu = %lu\n", reg + lmulIndex, timestamp + 1);
+    setRegTime(getVdIndex() + lmulIndex, timestamp + 1);
   }
 
   auto getWbFreeSignal(void) -> uint64_t { return wbFreeSignal; }
@@ -313,51 +277,32 @@ public:
   }
 
   // Get the max. timestamp for a target register group
-  uint64_t getMaxVdGroup(void) {
-    auto const emul = getLmul();
-    auto const registerBaseIndex = getVdIndex();
-    auto const start = vectorRegisterWrites.begin() + registerBaseIndex;
-    // Ready 1 cycle after register done
-    auto const max_elm = *(std::max_element(start, start + emul));
-    // std::printf("WAW: Max. v%lu - v%lu = %lu\n", registerBaseIndex,
-    //             registerBaseIndex + emul - 1, max_elm);
-    return max_elm;
-  }
+  uint64_t getMaxVdGroup(void) { return maxRegTime(getVdIndex(), getLmul()); }
 
   uint64_t getMaxVdGroupWide(void) {
-    auto const emul = 2 * getLmul();
-    auto const registerBaseIndex = getVdIndex();
-    auto start = vectorRegisterWrites.begin() + registerBaseIndex;
-    return (*(std::max_element(start, start + emul)));
+    return maxRegTime(getVdIndex(), 2 * getLmul());
   }
 
   uint64_t getMaxVdGroupNarrow(void) {
-    auto const emul = std::max(getLmul(), 1ul);
-    auto const registerBaseIndex = getVdIndex();
-    auto start = vectorRegisterWrites.begin() + registerBaseIndex;
-    return (*(std::max_element(start, start + emul)));
+    return maxRegTime(getVdIndex(), getLmul());
   }
 
   // Get the max. timestamp for a register group based on nf
+  // (whole-register and mask loads)
   uint64_t getMaxVdGroupNf(void) {
-    auto const nFields = getNf();
-    auto const registerBaseIndex = getVdIndex();
-    auto start = vectorRegisterWrites.begin() + registerBaseIndex;
-    // Ready 1 cycle after register done
-    return std::max((*(std::max_element(start, start + nFields))),
-                    dispatch_1_ready);
+    return std::max(maxRegTime(getVdIndex(), getNf()), dispatch_1_ready);
   }
 
   // Get the max. timestamp for the register groups of a segment load:
   // NF fields, each occupying an EMUL register group -> NF * EMUL registers
   uint64_t getMaxVdGroupSeg(void) {
-    auto const registerBaseIndex = getVdIndex();
-    // Spec guarantees vd + NF * EMUL <= 32; clamp anyway to stay in bounds
-    auto const nRegs = std::min<uint64_t>(getLoadStoreEmulNf(),
-                                          vectorRegisterWrites.size() -
-                                              registerBaseIndex);
-    auto start = vectorRegisterWrites.begin() + registerBaseIndex;
-    return std::max((*(std::max_element(start, start + nRegs))),
+    return std::max(maxRegTime(getVdIndex(), getLoadStoreEmulNf()),
+                    dispatch_1_ready);
+  }
+
+  // Same for indexed (segment) loads, where the data EMUL is LMUL
+  uint64_t getMaxVdGroupIndexed(void) {
+    return std::max(maxRegTime(getVdIndex(), getIndexedEmulNf()),
                     dispatch_1_ready);
   }
 
@@ -367,11 +312,7 @@ public:
 
   // Get the max. timestamp for a register group for load instructions
   uint64_t getMaxVdGroupLoad(void) {
-    auto const emul = getLoadStoreEmul();
-    auto const registerBaseIndex = getVdIndex();
-    auto start = vectorRegisterWrites.begin() + registerBaseIndex;
-    // Ready 1 cycle after register done
-    return std::max((*(std::max_element(start, start + emul))),
+    return std::max(maxRegTime(getVdIndex(), getLoadStoreEmul()),
                     dispatch_1_ready);
   }
 

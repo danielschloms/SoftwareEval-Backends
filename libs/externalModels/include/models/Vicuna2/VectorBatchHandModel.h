@@ -123,6 +123,15 @@ private:
     return isFractionalLmul != 0;
   }
 
+  // VLMAX = VLEN * LMUL / SEW elements (vlmul 0..3: LMUL 1..8,
+  // vlmul 5..7: LMUL 1/8..1/2)
+  auto getVlmax() -> uint64_t {
+    auto const elmsPerReg = vlen_ / getSew();
+    auto const vlmul = getEncodedLmul();
+    return lmulIsFractional(vlmul) ? elmsPerReg >> (8 - vlmul)
+                                   : elmsPerReg << vlmul;
+  }
+
   uint64_t vlen_ = 0;
 
 public:
@@ -218,6 +227,31 @@ public:
   // is LMUL (lsWidth is the index EEW and only sizes the index operand).
   // Non-segment indexed instructions trace nf = 0.
   auto getIndexedEmulNf() -> uint64_t { return getNf() * getLmul(); }
+
+  // Ready time of the index registers (vs2) batch `batch` of an indexed
+  // (segment) load/store depends on. The batches walk the NF * LMUL data
+  // registers field by field, and every field re-reads the same index group
+  // (the RTL repeats the index operand NF times). Data register r of a field
+  // holds elements [r * VLEN/SEW, (r+1) * VLEN/SEW) (capped at VLMAX for
+  // fractional LMUL); their indices (EEW = lsWidth) can span several index
+  // registers (index EEW > SEW) or share one with neighbouring data registers
+  // (index EEW < SEW).
+  auto getIndexVs2(uint64_t batch) -> uint64_t {
+    auto const reg = batch % getLmul();
+    auto const elmsPerReg = vlen_ / getSew();
+    auto const firstElm = reg * elmsPerReg;
+    auto const endElm = std::min(firstElm + elmsPerReg, getVlmax());
+    if (endElm <= firstElm) {
+      // Only reachable for reserved vtype settings
+      return regTime(getVs2Index());
+    }
+    auto const indexBytes = lsWidth_ptr[getInstrIndex()] / 8;
+    auto const vlenb = vlen_ / 8;
+    auto const firstIndexReg = firstElm * indexBytes / vlenb;
+    auto const lastIndexReg = (endElm * indexBytes - 1) / vlenb;
+    return maxRegTime(getVs2Index() + firstIndexReg,
+                      lastIndexReg - firstIndexReg + 1);
+  }
 
   auto getVs1() -> uint64_t { return regTime(getVs1Index()); }
   auto getVs2() -> uint64_t { return regTime(getVs2Index()); }

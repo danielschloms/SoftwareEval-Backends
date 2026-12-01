@@ -103,7 +103,7 @@ def updateCMakeList_allVariants(lib_):
     # Generate string substitutes
     variantDirEntries = ""
     for dir_i in targetDir.iterdir():
-        if dir_i.is_dir():
+        if dir_i.is_dir() and not (dir_i / "DISABLED").exists():  # skip disabled variants
             variantDirEntries += "ADD_SUBDIRECTORY(" + dir_i.name + ")\n"
 
     # Substitue template and update cMakeFile
@@ -199,14 +199,14 @@ def getAllVariantsDir(lib_):
 def getListOfVariantDirs(lib_):
     dirList = []
     for dir_i in getAllVariantsDir(lib_).iterdir():
-        if dir_i.is_dir():
+        if dir_i.is_dir() and not (dir_i / "DISABLED").exists():  # skip disabled variants
             dirList.append(dir_i)
     return dirList
 
 def getAllVariantNames(lib_):
     names = []
     for dir_i in getAllVariantsDir(lib_).iterdir():
-        if dir_i.is_dir():
+        if dir_i.is_dir() and not (dir_i / "DISABLED").exists():  # skip disabled variants
             names.append(dir_i.name)
     return names
 

@@ -33,10 +33,12 @@ private:
 	CV32E40P,
 	Vicuna_zvl512b,
 	Vicuna_zvl256b,
+	Ara_zvl2048b,
 	AssemblyTrace_RV64,
 	Vicuna_zvl1024b,
 	CVA6,
 	InstructionTrace_RV64,
+	AssemblyTrace_RV64V,
 	AssemblyTrace,
 	Vicuna_zvl64b,
 	Vicuna_zvl128b 

@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <set>
 #include <string>
 
 #include "PerformanceModel.h"
@@ -40,10 +41,19 @@ class VectorBatchHandModel : public ConnectorModel {
 private:
   // Vector register timestamps
   // std::array<uint64_t, 32> vectorRegisterReads{0};
+  // Time from which a register can be read (RAW dependencies)
   std::array<uint64_t, 32> vectorRegisterWrites{0};
+  // Time from which a register can be written again (WAW dependencies,
+  // checked by the dispatcher). Later than vectorRegisterWrites for results of
+  // the V2 pipeline: the dispatcher only releases an instruction whose
+  // destination has a pending write once that write has fully retired.
+  std::array<uint64_t, 32> vectorRegisterWawReady{0};
+  // Cycles in which the single vector register write port is taken
+  std::set<uint64_t> writePortBusy;
 
   // Vector signal timestamps
   uint64_t vsetSignal = 0;
+  uint64_t vcsrSignal = 0;
   uint64_t wbFreeSignal = 0;
   uint64_t memArbiterSignal = 0;
   uint64_t commitSignal = 0;
@@ -68,19 +78,35 @@ private:
   auto regTime(uint64_t reg) -> uint64_t {
     return reg < nVRegs ? vectorRegisterWrites[reg] : 0;
   }
-  auto setRegTime(uint64_t reg, uint64_t timestamp) -> void {
+  auto setRegTime(uint64_t reg, uint64_t timestamp, uint64_t wawDelay = 0)
+      -> void {
     if (reg < nVRegs) {
       vectorRegisterWrites[reg] = timestamp;
+      vectorRegisterWawReady[reg] = timestamp + wawDelay;
     }
   }
   // Max. timestamp of registers [base, base + count), clamped to v31
-  auto maxRegTime(uint64_t base, uint64_t count) -> uint64_t {
+  static auto maxTime(std::array<uint64_t, 32> const &times, uint64_t base,
+                      uint64_t count) -> uint64_t {
     if (base >= nVRegs) {
       return 0;
     }
     auto const end = std::max(std::min(base + count, nVRegs), base + 1);
-    auto const start = vectorRegisterWrites.begin();
-    return *std::max_element(start + base, start + end);
+    return *std::max_element(times.begin() + base, times.begin() + end);
+  }
+  // Read (RAW) readiness of a register group
+  auto maxRegTime(uint64_t base, uint64_t count) -> uint64_t {
+    return maxTime(vectorRegisterWrites, base, count);
+  }
+  // Write (WAW) readiness of a destination register group
+  auto maxWawTime(uint64_t base, uint64_t count) -> uint64_t {
+    return maxTime(vectorRegisterWawReady, base, count);
+  }
+
+  // vstart, vxsat, vxrm, vcsr, vl, vtype, vlenb
+  static auto isVectorCsr(uint64_t csr) -> bool {
+    return (csr >= 0x008 && csr <= 0x00A) || csr == 0x00F ||
+           (csr >= 0xC20 && csr <= 0xC22);
   }
 
   auto getSew() -> uint64_t {
@@ -154,6 +180,8 @@ public:
   uint64_t *vm_ptr;
   uint64_t *vtype_ptr;
   uint64_t *rs1_data_ptr;
+  // CSR address of CSR instructions
+  uint64_t *csrAddr_ptr;
 
   // Loads
   uint64_t *lsWidth_ptr;
@@ -268,8 +296,10 @@ public:
 
   auto setVdFinal(uint64_t timestamp) { setRegTime(getVdIndex(), timestamp); }
   auto setVd(uint64_t timestamp) { setRegTime(getVdIndex(), timestamp); }
-  auto setVd(unsigned lmulIndex, uint64_t timestamp) {
-    setRegTime(getVdIndex() + lmulIndex, timestamp + 1);
+  // Result register lmulIndex of vd is written at `timestamp`: readable one
+  // cycle later, writable again wawDelay cycles after that.
+  auto setVd(unsigned lmulIndex, uint64_t timestamp, uint64_t wawDelay = 0) {
+    setRegTime(getVdIndex() + lmulIndex, timestamp + 1, wawDelay);
   }
 
   auto getWbFreeSignal(void) -> uint64_t { return wbFreeSignal; }
@@ -278,6 +308,17 @@ public:
   }
 
   void setVsetSignal(uint64_t timestamp) { vsetSignal = timestamp + 1; }
+
+  // CSR instructions on vector CSRs are executed by the vector unit; the next
+  // instruction offloaded to it is issued one cycle later than usual (RTL:
+  // csr_access_stall in vproc_core). `timestamp` is the CSR instruction's ID
+  // time; the next vector instruction can leave ID one cycle after it.
+  void setVCsrSignal(uint64_t timestamp) {
+    if (isVectorCsr(csrAddr_ptr[getInstrIndex()])) {
+      vcsrSignal = timestamp + 2;
+    }
+  }
+  auto getVCsrSignal() -> uint64_t { return vcsrSignal; }
   auto getVsetSignal() -> uint64_t { return vsetSignal; };
 
   auto setMemArbiterSignal(uint64_t timestamp) -> void {
@@ -297,42 +338,62 @@ public:
   }
 
   // Get the max. timestamp for a target register group
-  uint64_t getMaxVdGroup(void) { return maxRegTime(getVdIndex(), getLmul()); }
+  uint64_t getMaxVdGroup(void) { return maxWawTime(getVdIndex(), getLmul()); }
+  // Reductions mark only vd itself as pending (vproc_pending_wr.sv).
+  uint64_t getMaxVdReg(void) { return maxWawTime(getVdIndex(), 1); }
 
   uint64_t getMaxVdGroupWide(void) {
-    return maxRegTime(getVdIndex(), 2 * getLmul());
+    return maxWawTime(getVdIndex(), 2 * getLmul());
   }
 
   uint64_t getMaxVdGroupNarrow(void) {
-    return maxRegTime(getVdIndex(), getLmul());
+    return maxWawTime(getVdIndex(), getLmul());
   }
 
   // Get the max. timestamp for a register group based on nf
   // (whole-register and mask loads)
   uint64_t getMaxVdGroupNf(void) {
-    return std::max(maxRegTime(getVdIndex(), getNf()), dispatch_1_ready);
+    return std::max(maxWawTime(getVdIndex(), getNf()), dispatch_1_ready);
   }
 
   // Get the max. timestamp for the register groups of a segment load:
   // NF fields, each occupying an EMUL register group -> NF * EMUL registers
   uint64_t getMaxVdGroupSeg(void) {
-    return std::max(maxRegTime(getVdIndex(), getLoadStoreEmulNf()),
+    return std::max(maxWawTime(getVdIndex(), getLoadStoreEmulNf()),
                     dispatch_1_ready);
   }
 
   // Same for indexed (segment) loads, where the data EMUL is LMUL
   uint64_t getMaxVdGroupIndexed(void) {
-    return std::max(maxRegTime(getVdIndex(), getIndexedEmulNf()),
+    return std::max(maxWawTime(getVdIndex(), getIndexedEmulNf()),
                     dispatch_1_ready);
   }
 
   uint64_t getDispatch1Ready(void) { return dispatch_1_ready; }
 
+  // Register writes of both pipelines share one write port (RTL:
+  // VPORT_WR_CNT = 1, the oldest instruction wins). Instructions are
+  // scheduled in program order, so an older one has always claimed its cycles
+  // already. Returns the first free cycle at or after `cycle` and takes it.
+  uint64_t claimWritePort(uint64_t cycle) {
+    while (writePortBusy.count(cycle)) {
+      ++cycle;
+    }
+    writePortBusy.insert(cycle);
+    // Forget cycles far behind; nothing is scheduled that far back
+    constexpr uint64_t horizon = 4096;
+    if (cycle > horizon) {
+      writePortBusy.erase(writePortBusy.begin(),
+                          writePortBusy.lower_bound(cycle - horizon));
+    }
+    return cycle;
+  }
+
   uint64_t getDispatch2Ready(void) { return dispatch_2_ready; }
 
   // Get the max. timestamp for a register group for load instructions
   uint64_t getMaxVdGroupLoad(void) {
-    return std::max(maxRegTime(getVdIndex(), getLoadStoreEmul()),
+    return std::max(maxWawTime(getVdIndex(), getLoadStoreEmul()),
                     dispatch_1_ready);
   }
 
